@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-apply local Smart Detection patch after a UniFi Protect update
+ConditionPathExists=/data/protect-local/tools/repatch.py
+ConditionPathExists=!/data/protect-local/DISABLED
+
+[Service]
+Type=oneshot
+# Triggered by the .path unit when Protect files change; restart Protect so the patch takes effect.
+ExecStart=/usr/bin/python3 -I /data/protect-local/tools/repatch.py --profile full --restart
+StandardOutput=journal
+StandardError=journal

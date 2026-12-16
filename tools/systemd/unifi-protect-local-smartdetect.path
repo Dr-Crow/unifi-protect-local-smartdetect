@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch UniFi Protect app files for updates that revert the local patch
+
+[Path]
+# Fires when an update rewrites the backend or the UI bundle back to stock.
+PathChanged=/usr/share/unifi-protect/app/service.js
+PathModified=/usr/share/unifi-protect/app/node_modules/@ubnt/unifi-protect-ui-internal/dist
+Unit=unifi-protect-local-smartdetect-watch.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Re-apply local Smart Detection patch before UniFi Protect starts
+Documentation=https://github.com/ (local project)
+Before=unifi-protect.service
+ConditionPathExists=/data/protect-local/tools/repatch.py
+ConditionPathExists=!/data/protect-local/DISABLED
+
+[Service]
+Type=oneshot
+# No --restart at boot: Protect has not started yet, so patching the files is enough.
+ExecStart=/usr/bin/python3 -I /data/protect-local/tools/repatch.py --profile full
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

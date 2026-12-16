@@ -1,0 +1,16 @@
+# Ubiquiti proprietary software and anything derived from it — never redistributed here.
+# These hold stock and patched copies of Protect's own minified bundles (service.js,
+# swai-*.js) and diffs of them. Only the small anchor excerpts inside our scripts ship.
+reference/
+build/
+dist/
+
+# Phase 2 reports can contain device identifiers (MAC, device id) and the owner email.
+phase2/*.txt
+protect-local-phase2.txt
+
+# misc
+node_modules/
+*.new
+*.verify.cjs
+.DS_Store
