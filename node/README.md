@@ -13,18 +13,26 @@ One self-contained Node script (`protect-local.mjs`). Node builtins only — not
 
 ### `enable` — headless data write (default, `--method db`)
 
-Writes the exact acceptance record the cloud path would write — a JWT of
-`{status:<actualVersion>}` signed with the NVR device id, which is byte-for-byte what
-ui.com stores — **plus** the feature flags, straight into Protect's Postgres.
+On Protect 7.3.74 the datastore is **PostgreSQL on `:5433`** (db `unifi-protect`) and the
+NVR is the single row of table **`nvrs`**. `enable` sets three of its `json` columns,
+straight in the DB:
 
-Because the stored agreement is signed with the real contract version, every
-"is this Ironclad-signed?" gate treats it as a cloud acceptance, so Face/LPR unlock with
-**zero edits to vendor code** and Remote Access stays off. Nothing to re-apply after a
-Protect update — it's data, not a code patch. This is the simple, version-generic path.
+| column | written value |
+|---|---|
+| `smartDetectAgreement` | `{"status":"agreed","lastUpdateAt":<now>}` |
+| `smartDetection` | `{"enable":true,"faceRecognition":true,"licensePlateRecognition":true}` (per `--features`) |
+| `agreements` | `{"smartDetectAgreement":{"data":<JWT>}}` |
 
-It **refuses to write** unless it can (1) locate the agreement record in the DB and
-(2) positively confirm the signing secret by verifying an existing acceptance token
-against candidate NVR identifiers. No guessing.
+Every Face/LPR gate in `service.js` reduces to `status && "local" !== status && <flag>`, so
+a plain **`"agreed"`** status (not `"local"`) unlocks them with **zero edits to vendor code**
+and Remote Access off. The `<JWT>` is HS256-signed with the NVR device id
+(`nvrs.deviceId` — exactly what `getNvrDeviceId` returns for a primary NVR); pre-signing it
+makes Protect's `checkSmartDetectAgreement` **verify cleanly instead of calling Ironclad
+cloud**. It's data, not a code patch, so nothing needs re-applying after a Protect update —
+and it's version-generic (depends on the DB shape, not minified bundle identifiers).
+
+The signing secret comes from `nvrs.deviceId` directly; if an acceptance JWT already exists
+the tool also verifies it to be sure. `--dry-run` prints the exact SQL and changes nothing.
 
 > Why it can't un-grey the stock web-UI buttons with Remote Access off: the compiled UI
 > disables the toggle on an independent `|| !isRemoteAccessEnabled` term, and that flag is
@@ -46,10 +54,12 @@ systemd for update survival (`install-persistence`).
 ## Quick start (on the gateway, as root)
 
 ```
-node protect-local.mjs status                 # read-only: what's installed, DB state
-node protect-local.mjs enable --dry-run        # show the SQL it would run, change nothing
-node protect-local.mjs enable                  # headless: write acceptance + enable all
-systemctl restart unifi-protect                # pick up the DB change
+PSQL="sudo -u postgres psql -p 5433 -d unifi-protect"
+node protect-local.mjs status     --psql "$PSQL"   # read-only: what's installed, DB state
+node protect-local.mjs backup-db  --psql "$PSQL"   # snapshot the columns enable will touch
+node protect-local.mjs enable --dry-run --psql "$PSQL"  # show the SQL it would run, change nothing
+node protect-local.mjs enable     --psql "$PSQL"   # headless: write acceptance + enable all (backs up first)
+systemctl restart unifi-protect                    # pick up the DB change
 ```
 
 Enable only some features:
@@ -62,16 +72,19 @@ node protect-local.mjs disable --features lpr             # turn LPR back off
 Undo everything:
 
 ```
-node protect-local.mjs revert                  # restore stock bundles + clear local agreement
+node protect-local.mjs revert --psql "$PSQL"               # restore stock bundles + clear local agreement (backs up first)
+node protect-local.mjs restore-db --file <backup.sql> --psql "$PSQL"   # or restore an exact prior snapshot
 ```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `status` | Read-only: bundle paths, patch state, DB agreement + whether the secret is confirmed. `--json` for machine output. |
-| `enable [--features ...]` | Headless DB write of acceptance + flags (default). `--method patch` to code-patch instead. |
-| `disable [--features ...]` | Clear the selected feature flags in the DB. |
+| `status` | Read-only: bundle paths, patch state, DB agreement status, feature flags, whether the device-id secret is present and the token verifies. `--json` for machine output. |
+| `enable [--features ...]` | Headless DB write of acceptance + flags (default; writes a DB backup first). `--method patch` to code-patch instead. |
+| `disable [--features ...]` | Clear the selected feature flags in the DB (backs up first). |
+| `backup-db [--out FILE]` | Snapshot the columns `enable`/`disable`/`revert` touch to a restore `.sql` (default under `/data/protect-local/db/`). |
+| `restore-db --file FILE` | Restore a `backup-db` snapshot (fed to psql on stdin, so it needs no db-user file access). |
 | `patch [--ui] [--profile full\|base]` | Apply the code patch to installed bundles. `--ui` documents intent to allow in-UI toggling. |
 | `repatch [--restart]` | Idempotent re-apply (for systemd); fail-safe, exits 0 unless `--restart` itself fails. |
 | `install-persistence` / `remove-persistence` | systemd units: re-patch before boot and on bundle change. For the code-patch route only. |
@@ -82,11 +95,16 @@ node protect-local.mjs revert                  # restore stock bundles + clear l
 
 `--app-dir DIR` (default `/usr/share/unifi-protect/app`) · `--backup-root DIR`
 (default `/data/protect-local`) · `--node PATH` · `--psql "psql ..."` · `--db NAME` ·
-`--nvr-id VALUE` · `--profile full|base` · `--dry-run` · `--yes` · `--json`
+`--nvr-id VALUE` · `--file FILE` · `--out FILE` · `--no-backup` · `--profile full|base` ·
+`--dry-run` · `--yes` · `--json`
 
 - `--psql` overrides the whole base command (connection is site-specific), e.g.
-  `--psql "psql -U unifi-protect -h /run/postgresql -d unifi-protect"`.
-- `--nvr-id` supplies the signing secret if there's no existing token to confirm it from.
+  `--psql "sudo -u postgres psql -p 5433 -d unifi-protect"`. The tool adds `-tAqX` /
+  `ON_ERROR_STOP=1` itself if you leave them out.
+- `--nvr-id` overrides the signing secret; by default it is the NVR `deviceId`, read from
+  the row (what Protect's `getNvrDeviceId` returns for a primary NVR).
+- `--no-backup` skips the automatic pre-write DB backup. `--out` sets the backup path;
+  `--file` points `restore-db` at a backup to apply.
 
 ## Profiles
 
@@ -98,22 +116,23 @@ node protect-local.mjs revert                  # restore stock bundles + clear l
 
 ## Safety
 
-- Nothing is written until confirmed: the DB path refuses without a located record and a
-  confirmed secret; the code path refuses (leaves stock) on any anchor mismatch.
-- Every patched file must pass `node --check` before it's installed.
+- `enable`, `disable` and `revert` write a restore `.sql` **before** touching the DB (skip
+  with `--no-backup`); restore with `restore-db --file …`.
+- The DB path locates the `nvrs` row before writing; the code path refuses (leaves stock)
+  on any anchor mismatch, and every patched file must pass `node --check` before install.
 - Stock files are backed up before any code change; `revert` restores them exactly.
 - Kill-switch: `touch /data/protect-local/DISABLED` stops `repatch` from doing anything.
-- `--dry-run` on `enable`/`disable`/`patch`/`revert` prints the exact SQL / edits and
-  changes nothing.
+- `--dry-run` on `enable`/`disable`/`patch`/`revert`/`backup-db`/`restore-db` prints the
+  exact SQL / edits and changes nothing.
 
-## Status: ready, pending one on-device check
+## Status
 
-The code-patch path is fully built and tested offline (anchors verified against the real
-stock 7.3.74 bundles; patched output passes `node --check`). The data-write path is built
-with schema introspection + secret discovery, but the **exact Postgres schema** (which
-table/column holds `smartDetectAgreement`, and the NVR device-id field) needs a one-time
-**read-only** confirmation on the gateway (Phase 2) before the first real `enable`. Until
-then, `enable --dry-run` shows precisely what it would run.
+Validated end-to-end on UniFi Protect 7.3.74 (UI 7.3.31) on a Cloud Gateway Fiber: the DB
+path's `status`, `enable --dry-run`, the real write (exercised inside a transaction and
+rolled back), and backup/restore were all confirmed against the live datastore. Offline
+tests (25/25) cover HS256 compatibility with Protect's `jsonwebtoken`, feature parsing,
+secret handling, and the code patch against the real stock bundles. A real `enable` still
+needs an operator decision and a Protect restart — see the [user guide](../docs/USER-GUIDE.md).
 
 ## Tests
 

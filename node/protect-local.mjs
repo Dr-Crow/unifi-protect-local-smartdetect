@@ -7,16 +7,19 @@
 //
 // Two ways to enable, by design:
 //
-//   enable  (default, method "db") — HEADLESS DATA WRITE. Writes the acceptance record
-//           the cloud path would write (a JWT of {status:<actualVersion>} signed with the
-//           NVR device id, exactly what ui.com stores) PLUS the feature flags, straight
-//           into Protect's Postgres. Because the stored agreement is signed with the real
-//           contract version, every "is this Ironclad-signed?" gate treats it as a cloud
-//           acceptance, so Face/LPR unlock with ZERO edits to vendor code and Remote
-//           Access stays off. Nothing to re-apply after a Protect update. This is the
-//           simple, version-generic path: it depends on the DB schema, not on minified
-//           bundle identifiers. Refuses to write unless it can locate the agreement record
-//           AND positively confirm the signing secret (see secret discovery).
+//   enable  (default, method "db") — HEADLESS DATA WRITE, no vendor-code edits. On
+//           Protect 7.3.74 the datastore is PostgreSQL on :5433 (db unifi-protect) and the
+//           NVR is the single row of table `nvrs`. enable sets three of its json columns:
+//             smartDetectAgreement = {status:"agreed", lastUpdateAt:<now>}
+//             smartDetection       = {enable, faceRecognition, licensePlateRecognition}
+//             agreements           = {smartDetectAgreement:{data:<JWT>}}
+//           The Face/LPR gates reduce to  status && "local" !== status && the flag  — so a
+//           plain "agreed" status (not "local") unlocks them with Remote Access off. The
+//           JWT is HS256-signed with the NVR device id (nvrs.deviceId == getNvrDeviceId for
+//           a primary NVR); pre-signing it makes Protect's checkSmartDetectAgreement verify
+//           cleanly instead of reaching out to Ironclad cloud. Version-generic: it depends
+//           on the DB shape, not on minified bundle identifiers. Nothing to re-apply after
+//           a Protect update.
 //
 //   patch   (fallback / for in-UI toggling) — the proven code patch of service.js and the
 //           swai UI bundle (full profile). Use it if the data path hits a schema surprise,
@@ -236,7 +239,14 @@ function nodeCheck(nodeBin, file) {
 // read-only until writeAcceptance(), which refuses unless the secret is confirmed.
 
 function psqlBase(opts) {
-  if (opts.psql) return opts.psql.split(' ').filter(Boolean);
+  if (opts.psql) {
+    // The override may be a wrapper (e.g. "sudo -u postgres psql -p 5433 -d unifi-protect").
+    // Ensure tuples-only / quiet / stop-on-error so output parses as plain values.
+    const parts = opts.psql.split(' ').filter(Boolean);
+    if (!parts.includes('-tAqX') && !parts.includes('-t')) parts.push('-tAqX');
+    if (!parts.includes('ON_ERROR_STOP=1')) parts.push('-v', 'ON_ERROR_STOP=1');
+    return parts;
+  }
   const base = ['psql', '-tAqX', '-v', 'ON_ERROR_STOP=1'];
   if (opts.db) base.push('-d', opts.db);
   return base;
@@ -250,38 +260,108 @@ function psql(opts, sql) {
   return r.stdout;
 }
 
-// Locate the row holding the Ironclad agreement and its JSONB column. Protect keeps the
-// NVR as a single-row device; the agreement lives in a JSONB column that contains the key
-// "smartDetectAgreement". We discover the (table, column, pk) generically.
+// Run a (possibly multi-statement) script by feeding it to psql on stdin. Used for restore,
+// so the backup file is read by us (root) and never needs to be readable by the db user.
+function psqlExec(opts, sql) {
+  const base = psqlBase(opts);
+  const r = spawnSync(base[0], base.slice(1), { input: sql, encoding: 'utf8' });
+  if (r.error) throw new Error(`psql not runnable: ${r.error.message}`);
+  if (r.status !== 0) throw new Error(`psql failed: ${(r.stderr || '').trim() || `exit ${r.status}`}`);
+  return r.stdout;
+}
+
+// Read one column's value as raw json text, preserving SQL NULL as a JS null.
+function readRawCol(opts, table, id, col) {
+  const out = psql(opts, `select coalesce("${col}"::text,'__PL_NULL__') from "${table}" where "id"='${String(id).replace(/'/g, "''")}' limit 1;`);
+  const v = out.replace(/\n+$/, '');
+  return v === '__PL_NULL__' ? null : v;
+}
+
+// Snapshot the columns enable/disable/revert touch, as a ready-to-run restore .sql under
+// backupRoot/db. Writing nothing to Protect's data — just copies current values out. The
+// file restores the exact prior state (NULLs preserved) and is runnable by hand too.
+function dbBackup(opts, loc) {
+  const dir = path.join(opts.backupRoot, 'db');
+  ensureDir(opts.backupRoot, 0o700);
+  ensureDir(dir, 0o700);
+  const file = opts.out || path.join(dir, `${loc.table}-${nowStamp()}.sql`);
+  const idQ = String(loc.id).replace(/'/g, "''");
+  const lit = (col) => {
+    const raw = readRawCol(opts, loc.table, loc.id, col);
+    return raw === null ? 'NULL' : `$pl$${raw}$pl$::json`;
+  };
+  const psqlHint = opts.psql || 'sudo -u postgres psql -p 5433 -d unifi-protect';
+  const sql =
+`-- protect-local DB backup ${new Date().toISOString()}
+-- table "${loc.table}" row id=${loc.id} (UniFi Protect datastore, Postgres :5433 / db unifi-protect)
+-- Restore by feeding this file to psql on stdin (so it needs no db-user file access):
+--   ${psqlHint} < "${file}"
+-- or:  node protect-local.mjs restore-db --file "${file}" --psql "${psqlHint}"
+UPDATE "${loc.table}" SET
+  "smartDetectAgreement" = ${lit('smartDetectAgreement')},
+  "smartDetection" = ${lit('smartDetection')},
+  "agreements" = ${lit('agreements')}
+WHERE "id"='${idQ}';
+`;
+  fs.writeFileSync(file, sql, { mode: 0o600 });
+  return file;
+}
+
+// Locate the NVR row that holds the agreement. In Protect 7.3.74 the datastore is
+// PostgreSQL on :5433 (db unifi-protect) and the agreement is RELATIONAL: table `nvrs`
+// has its own json columns `smartDetectAgreement` {status,lastUpdateAt},
+// `smartDetection` {enable,faceRecognition,licensePlateRecognition}, `agreements`
+// {smartDetectAgreement:{data:<jwt>}}, and `deviceId` (the HMAC secret == getNvrDeviceId
+// for a primary NVR). We find a table carrying all four columns that actually has a row
+// (a stacked `nvrStacks` mirror exists but is empty on a single gateway), preferring nvrs.
 function locateAgreement(opts) {
   const sql =
-    "select c.table_name, c.column_name " +
-    "from information_schema.columns c " +
-    "where c.data_type in ('jsonb','json') " +
-    "and c.table_schema not in ('pg_catalog','information_schema');";
-  const rows = psql(opts, sql).trim().split('\n').filter(Boolean).map((l) => l.split('|'));
-  for (const [table, column] of rows) {
-    // Does any row's JSONB in this column carry the agreement key?
-    let hit;
+    "select table_name from information_schema.columns " +
+    "where table_schema not in ('pg_catalog','information_schema') " +
+    "and column_name in ('smartDetectAgreement','smartDetection','agreements','deviceId') " +
+    "group by table_name having count(distinct column_name)=4;";
+  let tables;
+  try { tables = psql(opts, sql).trim().split('\n').map((s) => s.trim()).filter(Boolean); }
+  catch { return null; }
+  tables.sort((a, b) => (a === 'nvrs' ? -1 : b === 'nvrs' ? 1 : a.localeCompare(b)));
+  for (const table of tables) {
+    let out;
     try {
-      hit = psql(opts,
-        `select ctid::text, (${column} -> 'smartDetectAgreement')::text ` +
-        `from "${table}" where ${column} ? 'smartDetectAgreement' limit 1;`).trim();
+      out = psql(opts,
+        `select json_build_object(` +
+        `'id', t."id", 'deviceId', t."deviceId", ` +
+        `'smartDetectAgreement', t."smartDetectAgreement", ` +
+        `'smartDetection', t."smartDetection", ` +
+        `'agreements', t."agreements")::text ` +
+        `from "${table}" t limit 1;`).trim();
     } catch { continue; }
-    if (hit) {
-      const [ctid, agreementJson] = hit.split('|');
-      return { table, column, ctid, agreement: safeJson(agreementJson) };
-    }
+    if (!out) continue;
+    const row = safeJson(out);
+    if (!row || row.id == null) continue;
+    return {
+      table,
+      id: String(row.id),
+      deviceId: row.deviceId != null ? String(row.deviceId) : null,
+      agreement: row.smartDetectAgreement || {},
+      smartDetection: row.smartDetection || {},
+      agreements: row.agreements || {},
+    };
   }
   return null;
 }
 
 function safeJson(s) { try { return JSON.parse(s); } catch { return null; } }
 
-// Read the NVR row as JSON so we can harvest candidate signing secrets.
-function readNvrRow(opts, loc) {
-  const out = psql(opts, `select row_to_json(t) from "${loc.table}" t where ctid='${loc.ctid}' limit 1;`).trim();
-  return safeJson(out);
+// The signing secret is the NVR device id (getNvrDeviceId → nvr.deviceId for a primary
+// NVR), confirmed from service.js. If an acceptance JWT already exists we also verify it
+// to be certain; without one we still proceed, because the secret is known from deviceId.
+function resolveSecret(loc, opts) {
+  const token = loc.agreements && loc.agreements.smartDetectAgreement && loc.agreements.smartDetectAgreement.data;
+  const cands = candidateSecrets({ deviceId: loc.deviceId, id: loc.id }, opts.nvrId);
+  if (token) {
+    for (const s of cands) { try { verifyHS256(token, s); return { secret: s, verified: true, token }; } catch { /* next */ } }
+  }
+  return { secret: opts.nvrId || loc.deviceId || null, verified: false, token: token || null };
 }
 
 // getNvrDeviceId(nvr) is a device identifier string. We do not guess which field it is:
@@ -433,71 +513,59 @@ function doEnableDisable(opts, enable) {
   }
   const want = featureSet(opts.features);
   const loc = locateAgreement(opts);
-  if (!loc) { log('could not locate the Ironclad agreement record in Postgres. Re-run with --psql / --db, or confirm the schema (Phase 2).'); return 2; }
-  log(`  agreement at ${loc.table}.${loc.column} (ctid ${loc.ctid})`);
-  const nvrRow = readNvrRow(opts, loc);
-  const agreement = loc.agreement || {};
-  const actualContract = agreement.actualContract;
-  const actualVersion = agreement.actualVersion;
-  if (actualVersion == null) { log('agreement record has no actualVersion; cannot sign a matching acceptance.'); return 2; }
+  if (!loc) { log('could not locate the nvrs row in Postgres. Pass --psql "sudo -u postgres psql -p 5433 -d unifi-protect".'); return 2; }
+  log(`  nvr row at ${loc.table}.id=${loc.id}`);
+  const { secret, verified } = resolveSecret(loc, opts);
+  if (!secret) { log('  no deviceId on the nvr row and no --nvr-id given; cannot sign.'); return 2; }
+  log(`  signing secret = nvr.deviceId${verified ? ' (confirmed against existing token)' : ''}`);
 
-  // Confirm the signing secret.
-  const secrets = candidateSecrets(nvrRow, opts.nvrId);
-  const disc = discoverSecret(agreement, secrets);
-  let secret = disc.secret;
-  if (!secret) {
-    if (opts.nvrId) { secret = opts.nvrId; log('  WARNING: no existing token to confirm the secret; using --nvr-id as given.'); }
-    else {
-      log('  could not confirm the NVR signing secret (no existing acceptance JWT to match against).');
-      log('  Re-run with --nvr-id <device id> once Phase 2 confirms getNvrDeviceId, or accept once via any path to seed a token.');
-      return 2;
-    }
-  } else { log(`  signing secret confirmed by verifying the existing acceptance token`); }
-
-  const status = enable ? actualVersion : null; // enabling signs the real version (cloud-equivalent)
-  const token = enable ? signHS256({ status }, secret) : null;
-
-  // Build SQL: set the agreement data + status, and the feature flags.
-  const esc = (s) => String(s).replace(/'/g, "''");
+  const idQ = String(loc.id).replace(/'/g, "''");
   const stmts = [];
   if (enable) {
+    const anyFeature = want.smart || want.face || want.lpr;
+    // Any feature implies Smart Detection must be on; preserve unmanaged keys if any.
+    const sdFull = {
+      ...(loc.smartDetection || {}),
+      enable: anyFeature,
+      faceRecognition: !!want.face,
+      licensePlateRecognition: !!want.lpr,
+    };
+    const agr = { status: 'agreed', lastUpdateAt: Date.now() };
+    const jwtQ = signHS256({ status: 'agreed' }, secret).replace(/'/g, "''");
     stmts.push(
-      `update "${loc.table}" set ${loc.column} = jsonb_set(jsonb_set(${loc.column},` +
-      `'{smartDetectAgreement,data}', to_jsonb('${esc(token)}'::text), true),` +
-      `'{smartDetectAgreement,status}', to_jsonb('AGREED'::text), true) where ctid='${loc.ctid}';`);
-    // feature flags live in a smartDetection object on the same row/column (stock shape).
-    stmts.push(
-      `update "${loc.table}" set ${loc.column} = jsonb_set(jsonb_set(jsonb_set(` +
-      `coalesce(${loc.column},'{}'::jsonb),` +
-      `'{smartDetection,enable}', '${want.smart ? 'true' : 'false'}'::jsonb, true),` +
-      `'{smartDetection,faceRecognition}', '${want.face ? 'true' : 'false'}'::jsonb, true),` +
-      `'{smartDetection,licensePlateRecognition}', '${want.lpr ? 'true' : 'false'}'::jsonb, true) where ctid='${loc.ctid}';`);
+      `update "${loc.table}" set ` +
+      `"smartDetectAgreement" = $pl$${JSON.stringify(agr)}$pl$::json, ` +
+      `"smartDetection" = $pl$${JSON.stringify(sdFull)}$pl$::json, ` +
+      `"agreements" = jsonb_set(jsonb_set(coalesce("agreements"::jsonb,'{}'::jsonb),` +
+      `'{smartDetectAgreement}', coalesce("agreements"::jsonb->'smartDetectAgreement','{}'::jsonb), true),` +
+      `'{smartDetectAgreement,data}', to_jsonb('${jwtQ}'::text), true)::json ` +
+      `where "id"='${idQ}';`);
   } else {
-    // disable: clear the requested feature flags; if all three, also clear enable.
-    const sets = [];
-    if (want.face) sets.push(['faceRecognition', 'false']);
-    if (want.lpr) sets.push(['licensePlateRecognition', 'false']);
-    if (want.smart) sets.push(['enable', 'false']);
-    if (!sets.length) { log('nothing selected to disable'); return 0; }
-    let expr = loc.column;
-    for (const [k, v] of sets) expr = `jsonb_set(${expr},'{smartDetection,${k}}','${v}'::jsonb,true)`;
-    stmts.push(`update "${loc.table}" set ${loc.column} = ${expr} where ctid='${loc.ctid}';`);
+    const sd = { ...(loc.smartDetection || {}) };
+    if (want.face) sd.faceRecognition = false;
+    if (want.lpr) sd.licensePlateRecognition = false;
+    if (want.smart) sd.enable = false;
+    if (!want.face && !want.lpr && !want.smart) { log('nothing selected to disable'); return 0; }
+    stmts.push(`update "${loc.table}" set "smartDetection" = $pl$${JSON.stringify(sd)}$pl$::json where "id"='${idQ}';`);
   }
 
   if (opts.dryRun) { log('  --dry-run; SQL that would run:'); for (const s of stmts) log(`    ${s}`); return 0; }
+  if (!opts.noBackup) { const f = dbBackup(opts, loc); log(`  DB backup saved: ${f}  (restore: node protect-local.mjs restore-db --file "${f}" --psql "...")`); }
   for (const s of stmts) psql(opts, s);
 
   // Verify by reading back.
   const after = locateAgreement(opts);
   if (enable) {
-    const tok = after && after.agreement && after.agreement.data;
-    let ok = false; try { ok = verifyHS256(tok, secret).status === actualVersion; } catch { ok = false; }
-    if (!ok) { log('  WARNING: wrote the record but read-back verification did not confirm the token. Review manually.'); return 1; }
-    log('  verified: acceptance token reads back and verifies under the NVR secret.');
-    log(`  features now set — smart:${want.smart} face:${want.face} lpr:${want.lpr}`);
-    log('  Restart Protect (or reload) for the running process to pick up the DB change.');
+    const tok = after && after.agreements && after.agreements.smartDetectAgreement && after.agreements.smartDetectAgreement.data;
+    let ok = false; try { ok = verifyHS256(tok, secret).status === 'agreed'; } catch { ok = false; }
+    const st = after && after.agreement && after.agreement.status;
+    const sd = after.smartDetection || {};
+    log(`  read-back: status=${st} smart:${!!sd.enable} face:${!!sd.faceRecognition} lpr:${!!sd.licensePlateRecognition} tokenVerifies=${ok}`);
+    if (st !== 'agreed' || !ok) { log('  WARNING: read-back did not confirm the write; review manually.'); return 1; }
+    log('  Restart Protect for the running process to pick up the change: systemctl restart unifi-protect');
   } else {
-    log('  disabled the selected feature flags.');
+    const sd = after.smartDetection || {};
+    log(`  disabled selected flags — smart:${!!sd.enable} face:${!!sd.faceRecognition} lpr:${!!sd.licensePlateRecognition}`);
   }
   return 0;
 }
@@ -512,11 +580,16 @@ function doStatus(opts) {
     const loc = locateAgreement(opts);
     if (loc) {
       const a = loc.agreement || {};
-      report.db.agreement = { table: loc.table, column: loc.column, status: a.status, actualVersion: a.actualVersion, hasToken: !!a.data };
-      const nvrRow = readNvrRow(opts, loc);
-      const disc = discoverSecret(a, candidateSecrets(nvrRow, opts.nvrId));
-      report.db.secretConfirmed = disc.verified;
-      if (disc.verified && a.data) { try { report.db.tokenStatus = verifyHS256(a.data, disc.secret).status; } catch {} }
+      const sd = loc.smartDetection || {};
+      const token = loc.agreements && loc.agreements.smartDetectAgreement && loc.agreements.smartDetectAgreement.data;
+      const { secret, verified } = resolveSecret(loc, opts);
+      report.db.agreement = {
+        table: loc.table, id: loc.id, status: a.status || null, hasToken: !!token,
+        smart: !!sd.enable, face: !!sd.faceRecognition, lpr: !!sd.licensePlateRecognition,
+      };
+      report.db.secret = loc.deviceId ? 'nvr.deviceId present' : (opts.nvrId ? '--nvr-id' : 'MISSING');
+      report.db.tokenVerifies = verified;
+      if (token && secret) { try { report.db.tokenStatus = verifyHS256(token, secret).status; } catch {} }
     } else report.db.agreement = null;
   } catch (e) { report.db.error = e.message; }
   if (JSON_OUT) process.stdout.write(JSON.stringify(report, null, 2) + '\n');
@@ -528,9 +601,10 @@ function doStatus(opts) {
     if (report.db.error) log(`db:        error — ${report.db.error}`);
     else if (report.db.agreement) {
       const d = report.db;
-      log(`db agreement: status=${d.agreement.status} actualVersion=${d.agreement.actualVersion} hasToken=${d.agreement.hasToken}`);
-      log(`db secret:    confirmed=${d.secretConfirmed}${d.tokenStatus !== undefined ? ` tokenStatus=${d.tokenStatus}` : ''}`);
-    } else log('db agreement: not found (pass --psql/--db, or verify schema in Phase 2)');
+      log(`db agreement: status=${d.agreement.status} hasToken=${d.agreement.hasToken} (table ${d.agreement.table})`);
+      log(`db features:  smart=${d.agreement.smart} face=${d.agreement.face} lpr=${d.agreement.lpr}`);
+      log(`db secret:    ${d.secret} tokenVerifies=${d.tokenVerifies}${d.tokenStatus !== undefined ? ` tokenStatus=${d.tokenStatus}` : ''}`);
+    } else log('db agreement: not found (pass --psql "sudo -u postgres psql -p 5433 -d unifi-protect")');
   }
   return 0;
 }
@@ -550,22 +624,50 @@ function doRevert(opts) {
       fs.renameSync(tmp, dst); log(`  restored ${dst} from ${src}`);
     }
   } else log('  no code backup found (or bundles missing); skipping code restore');
-  // Clear DB agreement data + feature flags.
+  // Clear DB agreement + feature flags (back to a pristine, un-accepted local state).
   try {
     const loc = locateAgreement(opts);
     if (loc) {
-      const esc = loc.column;
+      const idQ = String(loc.id).replace(/'/g, "''");
+      const sd = { ...(loc.smartDetection || {}), enable: false, faceRecognition: false, licensePlateRecognition: false };
       const sql =
-        `update "${loc.table}" set ${esc} = jsonb_set(jsonb_set(jsonb_set(jsonb_set(${esc},` +
-        `'{smartDetectAgreement,data}','null'::jsonb,true),` +
-        `'{smartDetection,enable}','false'::jsonb,true),` +
-        `'{smartDetection,faceRecognition}','false'::jsonb,true),` +
-        `'{smartDetection,licensePlateRecognition}','false'::jsonb,true) where ctid='${loc.ctid}';`;
+        `update "${loc.table}" set ` +
+        `"smartDetectAgreement" = $pl$${JSON.stringify({ status: 'pending', lastUpdateAt: null })}$pl$::json, ` +
+        `"smartDetection" = $pl$${JSON.stringify(sd)}$pl$::json, ` +
+        `"agreements" = jsonb_set(coalesce("agreements"::jsonb,'{}'::jsonb),` +
+        `'{smartDetectAgreement,data}','null'::jsonb,true)::json ` +
+        `where "id"='${idQ}';`;
       if (opts.dryRun) log(`  --dry-run; would run: ${sql}`);
-      else { psql(opts, sql); log('  cleared local agreement token and feature flags in DB'); }
+      else {
+        if (!opts.noBackup) { const f = dbBackup(opts, loc); log(`  DB backup saved: ${f}`); }
+        psql(opts, sql); log('  cleared local agreement + feature flags in DB (status→pending)');
+      }
     }
   } catch (e) { log(`  db revert skipped: ${e.message}`); }
   log('revert done; restart Protect for it to take effect');
+  return 0;
+}
+
+// Standalone DB backup / restore (also run automatically before enable/disable/revert).
+function doBackupDb(opts) {
+  const loc = locateAgreement(opts);
+  if (!loc) { log('could not locate the nvrs row. Pass --psql "sudo -u postgres psql -p 5433 -d unifi-protect".'); return 2; }
+  if (opts.dryRun) { log(`  --dry-run; would snapshot ${loc.table} id=${loc.id} to ${opts.out || path.join(opts.backupRoot, 'db')}/`); return 0; }
+  const file = dbBackup(opts, loc);
+  log(`DB backup saved: ${file}`);
+  log(`restore with:   node protect-local.mjs restore-db --file "${file}" --psql "<same --psql>"`);
+  log(`          or:   <your psql> < "${file}"`);
+  return 0;
+}
+
+function doRestoreDb(opts) {
+  if (!opts.file) { log('restore-db needs --file <backup.sql> (from a prior backup-db / enable run)'); return 2; }
+  if (!fs.existsSync(opts.file)) { log(`backup file not found: ${opts.file}`); return 2; }
+  const sql = fs.readFileSync(opts.file, 'utf8');
+  if (opts.dryRun) { log(`  --dry-run; would feed ${opts.file} to psql:`); log(sql.replace(/^/gm, '    ')); return 0; }
+  psqlExec(opts, sql);
+  log(`restored from ${opts.file}`);
+  log('restart Protect for the running process to pick it up: systemctl restart unifi-protect');
   return 0;
 }
 
@@ -651,6 +753,9 @@ function parseArgs(argv) {
       case '--psql': opts.psql = val(); break;
       case '--db': opts.db = val(); break;
       case '--nvr-id': opts.nvrId = val(); break;
+      case '--file': opts.file = val(); break;
+      case '--out': opts.out = val(); break;
+      case '--no-backup': opts.noBackup = true; break;
       case '--features': opts.features = val(); break;
       case '--method': opts.method = val(); break;
       case '--profile': opts.profile = val(); break;
@@ -671,14 +776,18 @@ Commands:
   status                              read-only: bundles, patch state, DB agreement + secret
   enable  [--features smart,face,lpr] headless DB write (default). --method patch for code patch
   disable [--features smart,face,lpr] clear selected feature flags (DB)
+  backup-db [--out FILE]              snapshot the columns enable/disable touch (restore .sql)
+  restore-db --file FILE              restore a backup-db snapshot
   patch   [--ui] [--profile full|base] apply the code patch to installed bundles
   repatch [--restart]                 idempotent re-apply (for systemd); fail-safe
   install-persistence / remove-persistence   systemd units for update survival
   revert                              restore stock bundles + clear local agreement
   uninstall                           remove persistence, then revert
 
+enable/disable/revert auto-write a DB backup first (skip with --no-backup).
+
 Global flags: --app-dir --backup-root --node --psql "psql ..." --db --nvr-id
-              --profile full|base --dry-run --yes --json`;
+              --file --out --no-backup --profile full|base --dry-run --yes --json`;
 
 function main() {
   const { cmd, opts } = parseArgs(process.argv.slice(2));
@@ -687,6 +796,8 @@ function main() {
       case 'status': return doStatus(opts);
       case 'enable': return doEnableDisable(opts, true);
       case 'disable': return doEnableDisable(opts, false);
+      case 'backup-db': return doBackupDb(opts);
+      case 'restore-db': return doRestoreDb(opts);
       case 'patch': return doPatch(opts, { ui: !!opts.ui });
       case 'repatch': return doRepatch(opts);
       case 'install-persistence': return doInstallPersistence(opts);

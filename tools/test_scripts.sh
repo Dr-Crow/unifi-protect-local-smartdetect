@@ -7,7 +7,7 @@ set -euo pipefail
 PROJ=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$PROJ/dist/bundle-full/service.js" ] || { echo "run tools/make_bundle.sh full first"; exit 1; }
 exec docker run --rm --network none \
-  -v "$PROJ/reference/Protect-7.3.70-vs-7.3.74/RTR-01-7.3.74:/stock:ro" \
+  -v "$PROJ/reference/Protect-7.3.70-vs-7.3.74/gateway-7.3.74:/stock:ro" \
   -v "$PROJ/dist/bundle-full:/bundle:ro" \
   python:3.12-slim-bookworm bash -euo pipefail -c '
 APP=/usr/share/unifi-protect/app

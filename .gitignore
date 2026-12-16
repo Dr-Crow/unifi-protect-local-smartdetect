@@ -5,9 +5,8 @@ reference/
 build/
 dist/
 
-# Phase 2 reports can contain device identifiers (MAC, device id) and the owner email.
-phase2/*.txt
-protect-local-phase2.txt
+# DB backups contain your NVR device id — keep them on the console, not in git.
+*.sql
 
 # misc
 node_modules/

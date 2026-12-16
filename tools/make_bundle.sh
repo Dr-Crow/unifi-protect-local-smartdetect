@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Assemble the console bundle you copy to RTR-01. Run on the Mac from the project root:
+# Assemble the console bundle you copy to the gateway. Run on the Mac from the project root:
 #   tools/make_bundle.sh [full|base]
 # Produces dist/bundle-<profile>/ with the patched files, scripts, re-patcher and units.
 set -euo pipefail

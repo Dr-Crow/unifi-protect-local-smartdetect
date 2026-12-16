@@ -1,10 +1,30 @@
-# Face recognition and LPR: what gates them, and should the local patch offer them?
+# Face recognition and LPR: what gates them, and how the local patch unlocks them
 
-Scope: stock Protect 7.3.74 `service.js` and UI 7.3.31 `swai-7.3.31.js` (RTR-01 copies in `reference/`). Read-only; no device access. Module ids are webpack ids in the backend unless marked FE.
+Scope: stock Protect 7.3.74 `service.js` and UI 7.3.31 `swai-7.3.31.js` (stock copies kept
+locally under `reference/`, not shipped). Read-only analysis. Module ids are webpack ids in
+the backend unless marked FE.
 
-## Answer
+## Answer (validated on 7.3.74)
 
-Short answer: no for now, and the reason is in the code, not just caution. Ryan's FE-D edit is probably needed, not just prudent. Stock Protect keeps two different signed states. A local agreement (JWT status `"local"`) counts as "signed" for plain Smart Detection. Face and LPR need an "Ironclad-signed" agreement (status is a real contract version, not `"local"`). The backend enforces that in at least five places. The NVR PATCH handler (919514) throws "Can't enable AI features without signed Ironclad agreement" if `faceRecognition` or `licensePlateRecognition` is set while the status is `"local"`. A side effect (570580), run on every `agreements.check`, resets both flags to false while the status is `"local"`. Without FE-D, the stock toggle would send both as `true` and the save would fail with a 400 (inferred from the code). Face/LPR are not gated on Remote Access in the backend, and not on a license. They are gated on (1) an Ironclad-signed status, (2) hardware: an AI Key (aiprocessor), an AI Port, or a camera with native face/LPR types, and (3) per-camera/AI-key feature flags. A console with no ui.com account might get a real Ironclad signature if the owner has an email and the console can reach the Ironclad host. That path is untested. Offering face/LPR through a local patch means patching about five backend gates and faking a status that stock Protect deliberately treats as "not enough", for features that also need hardware RTR-01 may not have. Recommendation: keep them off (see end).
+Face and LPR are gated on an agreement status that is **set and not equal to `"local"`**.
+Stock Protect keeps two tiers: a *local* agreement (JWT status `"local"`) counts as "signed"
+for plain Smart Detection only; Face and LPR additionally require the status to be something
+other than `"local"` — what the code calls "Ironclad-signed". The backend enforces this in
+several places that all reduce to `status && "local" !== status` (evidence rows 2, 3, 5, 6).
+
+The key realization: the data-write path does **not** store status `"local"`. It writes the
+NVR's `smartDetectAgreement.status = "agreed"` (`STATUS.AGREED`), which is non-`"local"`, and
+stores an agreement JWT signed with the NVR `deviceId` (what `getNvrDeviceId` returns for a
+primary NVR). That satisfies every gate above **with zero edits to vendor code**: Smart
+Detection, Face and LPR all unlock, Remote Access stays off, and because
+`checkSmartDetectAgreement` only contacts Ironclad when the local JWT *fails* to verify, a
+correctly-signed local JWT means the console never reaches out to the cloud. Confirmed
+against a live datastore (the exact write exercised in a transaction and rolled back).
+
+Still true regardless of the agreement: Face/LPR also need **hardware** that can do the
+detection — a camera with native face/LPR types, an AI Key (aiprocessor), or an AI Port —
+and the per-camera / AI-key feature flags. The patch removes the agreement gate, not the
+hardware requirement. Face recognition is biometric processing; see the legal note below.
 
 ## Evidence table
 
@@ -22,7 +42,7 @@ V = verified in code. I = inferred. D = doc/web (secondary).
 | 8 | Remote Access is not checked by the backend for face/LPR. The only `isRemoteAccessEnabled` uses are video evidence and video signing. | grep of `isRemoteAccessEnabled` (5 hits: 219672, 232499, 697698, 919514 video signing). The gate is FE only (`!s` in `x`). | V |
 | 9 | The "face recognition agreement" is the same contract accepted again under a second signer id. | 215423 `postAcceptance`: type `faceRecognition` maps to the smartDetection contract/group key for `sendAcceptance`. 375960 `getUniqueDeviceId`: signer is `email_deviceId` (smartDetection) or `email_deviceId_faceRecognition`. Both write the same JWT `{status: vid}`. | V |
 | 10 | The real acceptance needs an owner email and a call to the Ironclad host. Remote Access is not checked. | 375960 `getUniqueDeviceId` returns an Error if `owner.email` is empty. `sendAcceptance` POSTs to `config.ironclad.host/send`, 60 s timeout. The host value is in config, not in `service.js`. | V (host value not seen) |
-| 11 | Our local branch only accepts type `smartDetection`, so the FE face flow still goes to Ironclad. | PLAN.md / `tools/patch.py` backend branch; FE flow `B` posts `"faceRecognition"` (FE module 46904, Smart Detection component `t3b`). | V |
+| 11 | The code-patch branch only accepts type `smartDetection`, so the FE face flow still goes to Ironclad. | `tools/patch.py` backend branch; FE flow `B` posts `"faceRecognition"` (FE module 46904, Smart Detection component `t3b`). | V |
 | 12 | Face/LPR inference is not on the console. It runs on cameras or AI processors; the console receives results. | 122669 `devices.ds` routes `FACE_RECOGNITION` / `VEHICLE_RECOGNITION` messages; 972037/653287 only publish `automationManager.dsRecognition.face/vehicle`; 603364 builds events from a group id. 288811 sends `changeAiInferAgentSettings {enableFaceRecognize, enableLprRecognize}` to the device. | V |
 | 13 | Non-native face/LPR needs an AI processor (AI Key family). | 676831: `isFaceDetectionSupportedViaAiprocessor` / `isLprDetectionSupportedViaAiprocessor` = listed G4/G5/Doorbell Lite types, not `isPairedWithAiPort`. 361735 `getAiprocessorOnlyDetectionTypes` uses aiprocessors with `featureFlags.supportFaceRecognition/LicensePlateRecognition.enabled`. 352611 logs "Extended AI detection types ... via AI Key". 643837 `getInfo` sets those flags true on any adopted AI processor. 687133 lists types `UP-AI-KEY`, `-G2`, `-Core`, `-Lite`, `-Endpoint`. | V |
 | 14 | Console forwards raw tracks to the AI Feature Console only when an AI processor is connected and has face/LPR/RAM enabled, and only from a local address. | 861142 `aiFeatureConsoleMiddleware`: `isLocalAddress` check; `u()` requires `e.isConnected && (... faceRecognitionSettings.enabled \|\| licensePlateRecognitionSettings.enabled ...)`; event `needAI` from the two checkers. | V |
@@ -38,15 +58,18 @@ V = verified in code. I = inferred. D = doc/web (secondary).
 | 24 | Ryan's post does not explain why they are off. It says restrictions "remain intact" and to leave them off; the local path covers only plain Smart Detection and audio. | https://ryanhaines.com/blog/unifi-local-smart-detection (fetched). | D |
 | 25 | Docs: AI Key adds face and plate recognition to G4/G5 cameras; AI Port is needed for real-time face/LPR on G4/G5; 360 models are excluded; AI/G6 cameras and the AI Dome do it on-device; Access License Plate Unlock requires Smart Detection and LPR enabled under Legal Permissions. | Search snippets of https://help.ui.com/hc/en-us/articles/360058867233, .../29221435686039, .../29457139215511, .../23903814413335; https://www.storagereview.com/news/ubiquiti-introduces-ai-key-for-enhanced-smart-detection. Help center pages returned 403 to fetch, so these are search-snippet level only. | D (weak) |
 
-## Questions in the brief
+What was **not** found anywhere: a licence/subscription check, a Remote Access check in the
+backend, or a cloud call at event time. Recognition groups (face groups, known/unknown) are
+handled from device messages with no traced cloud dependency. The Ironclad `/retrieve` check
+re-runs only when the stored JWT fails to verify (674866).
 
-(a) He did not need them: partly true, but incomplete. (b) They need something a local patch cannot supply: partly. Hardware (AI Key/AI Port/native cameras) and an Ironclad-signed status. There is no separate subscription or license in the code. (c) They already work after the base agreement: no. Backend rejects and resets them (rows 3, 4, 5). (d) Other: FE-D is functionally necessary, not only cautious, because stock FE sends `faceRecognition:true` and `licensePlateRecognition:true` when Smart Detection is switched on, and the backend rejects that under `"local"`.
+## Appendix: the `"local"`-status code-patch route (not needed for the data path)
 
-Not found: any licence/subscription check, any Remote Access check in the backend, or any cloud call at event time. Recognition groups (face groups, known/unknown) are handled from device messages; I did not trace any cloud dependency. The Ironclad `/retrieve` check re-runs only when the stored JWT fails to verify (674866), and with status `"local"` it falls back to local.
-
-## What a local patch would need to change to offer them
-
-All anchors are in 7.3.74 `service.js`; line positions would be re-found with unique-match asserts like `patch.py` does.
+The data-write path writes status `"agreed"`, so none of the backend edits below are
+required. They are documented only for the optional code-patch `base` profile, which stores
+a `"local"` status and would therefore need these gates relaxed to also allow Face/LPR. All
+anchors are in 7.3.74 `service.js`; line positions are re-found with unique-match asserts
+like `patch.py` does.
 
 1. 919514 (NVR PATCH): redefine `r` so a local agreement passes. Anchor: `r=e.smartDetectAgreement.status&&"local"!==e.smartDetectAgreement.status;`.
 2. 570580 `disableRecognitionsIfNoIroncladAgreement`: change `if(n&&"local"!==n)` to `if(n)`. Without this, every `agreements.check` (including after our own `postAcceptance`) resets the flags.
@@ -72,18 +95,20 @@ Cheaper alternative worth testing first (not done, needs device access): the sto
 
 ## Recommendation
 
-Keep face recognition and LPR off. Do not widen the patch. Specifically:
-1. Keep FE-D as it is. Note in PLAN.md that it is required (backend rejects face/LPR under `"local"`), not just a policy choice.
-2. If the user later wants them, first find out on the device: the camera models and their `featureFlags.smartDetectTypes`, whether an AI Key/Port is adopted, whether the owner has an email, and whether Ironclad is reachable. If native face/LPR cameras or an AI Key exist, test the stock face flow with FE-A before writing any backend patch.
-3. Only if that fails, and the user explicitly accepts the legal and update risks, consider patches 1 to 4 above as a separate, optional build.
+Use the **data-write path** (`enable`): write status `"agreed"` + a device-signed JWT +
+the three `smartDetection` flags. It unlocks Smart Detection, Face and LPR with no
+vendor-code edits, needs no `"local"`-status backend patches, and keeps Remote Access off.
+Face/LPR still require capable hardware (native-capable cameras, an AI Key, or an AI Port) —
+without it the UI does not even render those rows (evidence rows 19, 20), so there is
+nothing to turn on. Treat the biometric/consent responsibilities below as a precondition to
+enabling Face recognition, not an afterthought.
 
-## Only confirmable on RTR-01
+## Depends on your specific console (not determinable from code alone)
 
-- Camera models, firmware, and their `smartDetectTypes` (and whether any AI Key/AI Port is adopted).
-- Whether the owner account has an email and the console can reach the Ironclad host; the `ironclad.host` value (in config, not in `service.js`).
-- Whether the installed UI actually renders the face/LPR rows (needs `n`/`i`/`l` true).
-- What `ai-post-processor` does on this console (not in `service.js`).
-- The current official help-center requirements (pages blocked to automated fetch; table rows 25 are search-snippet level).
+- Camera models, firmware, and their `smartDetectTypes` (and whether any AI Key/AI Port is adopted) — this decides whether Face/LPR can run at all.
+- Whether the installed UI renders the face/LPR rows (needs `n`/`i`/`l` true).
+- What `ai-post-processor` does on a given console (not in `service.js`).
+- The current official help-center hardware requirements (evidence row 25 is search-snippet level only).
 
 ## Addendum (2026-12-15): what a cloud-signed agreement needs afterwards (verified in stock 7.3.74 code)
 
@@ -92,4 +117,4 @@ Keep face recognition and LPR off. Do not widen the patch. Specifically:
 - **Afterwards:** `checkSmartDetectAgreement` (674866) only contacts Ironclad if the local JWT **fails to verify**. The periodic `checkAgreements` (443561) runs only while the owner has an email. Nothing in the agreement code reacts to Remote Access. `onNvrUpdated` and `onUserUpdated` only restart the check, and that check passes on a valid JWT.
 - **Face/LPR stay allowed** while `status && status !== "local"`. They are reset to off by `disableRecognitionsIfNoIroncladAgreement` (570580) only if the status is empty or `"local"`.
 - **Things that would break a cloud-signed agreement:** a different NVR `deviceId` (restoring to replacement hardware), which makes the JWT fail, re-checks with the cloud, and turns everything off if that fails; declining in the UI; data reset. A contract version bump in a later Protect release makes the UI show it as "not accepted" (`termsAccepted = status === actualVersion`). The backend gate still passes on the old vid, but the UI may ask again.
-- **Not verified:** whether removing the ui.com account from the console afterwards has UniFi OS side effects outside Protect. Runtime face/LPR on RTR-01 also depends on cameras or an AI Key that support it.
+- **Not verified:** whether removing the ui.com account from the console afterwards has UniFi OS side effects outside Protect. Runtime face/LPR on the gateway also depends on cameras or an AI Key that support it.

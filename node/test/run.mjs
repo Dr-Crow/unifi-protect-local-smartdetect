@@ -12,7 +12,7 @@ import {
 } from '../protect-local.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const REF = path.resolve(here, '../../reference/Protect-7.3.70-vs-7.3.74/RTR-01-7.3.74');
+const REF = path.resolve(here, '../../reference/Protect-7.3.70-vs-7.3.74/gateway-7.3.74');
 const node = process.execPath;
 
 let pass = 0, fail = 0;
